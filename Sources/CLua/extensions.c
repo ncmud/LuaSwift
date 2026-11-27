@@ -18,6 +18,45 @@ void luaswift_set_functions(lua_CFunction callClosure, lua_CFunction callContinu
     LuaStateHooks_callHook = callHook;
 }
 
+static luaswift_CallbackHooks callbackHooks = { NULL, NULL, NULL, NULL };
+
+void luaswift_set_callback_hooks(luaswift_CallbackHooks hooks) {
+    callbackHooks = hooks;
+}
+
+// Raises a memory error. Only called once the Swift code has returned, so there are only C frames to unwind through.
+static int memoryError(lua_State *L) {
+    // The message is preallocated by Lua so pushing it cannot fail, and (from 5.4) lua_error() raises LUA_ERRMEM
+    // rather than LUA_ERRRUN on seeing it.
+    lua_pushliteral(L, "not enough memory");
+    return lua_error(L);
+}
+
+// Calls from C into LuaClosures, continuations and for_pairs blocks go via this (luaswift_hookfn does the equivalent
+// for hooks) so that the exit hook runs before anything which might error or yield.
+static int callSwift(lua_State *L, lua_CFunction fn) {
+    if (callbackHooks.enter) {
+        callbackHooks.enter(L);
+    }
+    int ret = fn(L);
+    if (callbackHooks.exit && callbackHooks.exit(L)) {
+        lua_settop(L, 0); // Guarantees there is room for the error message
+        return memoryError(L);
+    }
+    return ret;
+}
+
+// Note, if the call yields then afterCall is never called. A host which resumes coroutines is expected to reset
+// whatever state its hooks track around the resume.
+int luaswift_pcallk(lua_State *L, int nargs, int nret, int msgh, lua_KContext ctx, lua_KFunction k) {
+    int token = callbackHooks.beforeCall ? callbackHooks.beforeCall(L) : 0;
+    int ret = lua_pcallk(L, nargs, nret, msgh, ctx, k);
+    if (callbackHooks.afterCall) {
+        callbackHooks.afterCall(L, token);
+    }
+    return ret;
+}
+
 int luaswift_searcher_preload(lua_State *L) {
     const char *name = luaL_checkstring(L, 1);
     lua_getfield(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
@@ -61,7 +100,7 @@ static int handleClosureResult(lua_State *L, int ret) {
         }
 
         lua_KContext ctx = (lua_KContext)continuationIndex;
-        return continuation(L, lua_pcallk(L, nargs, nret, msgh, ctx, continuation), ctx);
+        return continuation(L, luaswift_pcallk(L, nargs, nret, msgh, ctx, continuation), ctx);
     } else if (ret == LUASWIFT_CALLCLOSURE_YIELD) {
         int nresults = (int)lua_tointeger(L, -1);
         lua_pop(L, 1);
@@ -84,7 +123,7 @@ static int handleClosureResult(lua_State *L, int ret) {
 }
 
 int luaswift_callclosurewrapper(lua_State *L) {
-    int ret = LuaClosureWrapper_callClosure(L);
+    int ret = callSwift(L, LuaClosureWrapper_callClosure);
     return handleClosureResult(L, ret);
 }
 
@@ -92,7 +131,7 @@ static int continuation(lua_State *L, int status, lua_KContext ctx) {
     int continuationIndex = (int)ctx;
     lua_pushinteger(L, continuationIndex);
     lua_pushinteger(L, status);
-    int ret = LuaClosureWrapper_callContinuation(L);
+    int ret = callSwift(L, LuaClosureWrapper_callContinuation);
     return handleClosureResult(L, ret);
 }
 
@@ -259,7 +298,7 @@ int luaswift_do_for_pairs(lua_State *L) {
         }
 
         lua_pushvalue(L, 3); // 6 = block
-        int ret = callUnmanagedClosure(L);
+        int ret = callSwift(L, callUnmanagedClosure);
         // ret is not a conventional result code, only the following 3 values are valid with these specific meanings:
         if (ret == 1) {
             // new k is in position 4 ready to go round loop again
@@ -288,7 +327,7 @@ int luaswift_do_for_ipairs(lua_State *L) {
             break;
         }
         lua_pushvalue(L, 3); // block
-        int ret = callUnmanagedClosure(L);
+        int ret = callSwift(L, callUnmanagedClosure);
         if (ret == 1) {
             // Keep going
         } else if (ret == 0) {
@@ -335,7 +374,13 @@ int luaswift_concat(lua_State *L) {
 }
 
 void luaswift_hookfn(lua_State *L, lua_Debug *ar) {
+    if (callbackHooks.enter) {
+        callbackHooks.enter(L);
+    }
     int ret = LuaStateHooks_callHook(L, ar);
+    if (callbackHooks.exit && callbackHooks.exit(L)) {
+        memoryError(L);
+    }
     if (ret == LUASWIFT_CALLCLOSURE_ERROR) {
         lua_error(L);
     } else if (ret == LUASWIFT_CALLCLOSURE_YIELD) {

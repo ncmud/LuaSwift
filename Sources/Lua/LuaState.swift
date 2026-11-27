@@ -2991,7 +2991,7 @@ extension UnsafeMutablePointer where Pointee == lua_State {
     /// - Returns: an error (of type determined by whether a ``LuaErrorConverter`` is set) if the function errored,
     ///   `nil` otherwise.
     public func trypcall(nargs: CInt, nret: CInt, msgh: CInt) -> Error? {
-        let err = lua_pcall(self, nargs, nret, msgh)
+        let err = luaswift_pcallk(self, nargs, nret, msgh, 0, nil)
         if err == LUA_OK {
             return nil
         } else {

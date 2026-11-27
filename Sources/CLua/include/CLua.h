@@ -248,6 +248,33 @@ static inline char *luaL_prepbuffer(luaL_Buffer *bf) {
 typedef int(*luaswift_Hook)(lua_State *L, lua_Debug *ar);
 
 void luaswift_set_functions(lua_CFunction callClosure, lua_CFunction callContinuation, luaswift_Hook callHook);
+
+// Optional functions for a host that needs to know when Swift code is running on behalf of Lua, for example a custom
+// allocator which must not fail while there are Swift frames on the C stack. All default to NULL, meaning nothing is
+// called. They are process-wide and must not error.
+typedef struct luaswift_CallbackHooks {
+    // Called from C immediately before and after every call into a LuaClosure, a continuation, a for_pairs or
+    // for_ipairs block, or a hook. `exit` is called before any error from the Swift code is raised (and before any
+    // yield or callk it requested), so it always runs. If `exit` returns non-zero a memory error is raised in place
+    // of whatever the Swift code returned.
+    //
+    // Functions which Lua calls directly are not covered: the __gc of userdata pushed with push(userdata:) and of
+    // the hooks state tracker, which do not normally allocate from the Lua state, and defaultTracebackFn, which does (it
+    // calls luaL_traceback).
+    void (*enter)(lua_State *L);
+    int (*exit)(lua_State *L);
+    // Called around every protected call made by pcall(), trypcall() and pcallk(), which includes the calls LuaSwift
+    // makes internally to run code which may invoke metamethods. Whatever `beforeCall` returns is passed to
+    // `afterCall`. `afterCall` is not called if the call yields.
+    int (*beforeCall)(lua_State *L);
+    void (*afterCall)(lua_State *L, int token);
+} luaswift_CallbackHooks;
+
+void luaswift_set_callback_hooks(luaswift_CallbackHooks hooks);
+
+// As per lua_pcallk() but calling the beforeCall and afterCall hooks.
+int luaswift_pcallk(lua_State *L, int nargs, int nret, int msgh, lua_KContext ctx, lua_KFunction k);
+
 bool luaswift_fnsequal(lua_CFunction lhs, lua_CFunction rhs);
 bool luaswift_hooksequal(lua_Hook lhs, lua_Hook rhs);
 

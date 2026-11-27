@@ -127,6 +127,72 @@ final class LuaTests: XCTestCase {
 
     let unsafeLibs = ["os", "io", "package", "debug"]
 
+    func testCallbackHooks() throws {
+        struct Counts {
+            static var depth = 0
+            static var maxDepth = 0
+            static var depthInLua = -1
+            static var failExit = false
+        }
+        luaswift_set_callback_hooks(luaswift_CallbackHooks(
+            enter: { _ in
+                Counts.depth += 1
+                Counts.maxDepth = max(Counts.maxDepth, Counts.depth)
+            },
+            exit: { _ in
+                Counts.depth -= 1
+                return Counts.failExit ? 1 : 0
+            },
+            beforeCall: { _ in
+                let depth = Counts.depth
+                Counts.depth = 0
+                return CInt(depth)
+            },
+            afterCall: { _, token in Counts.depth = Int(token) }))
+        defer {
+            luaswift_set_callback_hooks(luaswift_CallbackHooks(enter: nil, exit: nil, beforeCall: nil, afterCall: nil))
+        }
+
+        L.openLibraries(.safe)
+        L.setglobal(name: "record", value: .closure { L in
+            Counts.depthInLua = Counts.depth
+            return 0
+        })
+        L.setglobal(name: "outer", value: .closure { L in
+            // Lua code called from within a closure runs with the depth reset
+            try L.load(string: "record()")
+            Counts.depth = 5
+            Counts.depthInLua = -1
+            try L.pcall(nargs: 0, nret: 0)
+            XCTAssertEqual(Counts.depth, 5)
+            Counts.depth = 1
+            return 0
+        })
+        L.setglobal(name: "throws", value: .closure { L in
+            throw L.error("nope")
+        })
+
+        try L.load(string: "outer()")
+        try L.pcall(nargs: 0, nret: 0)
+        XCTAssertEqual(Counts.depth, 0)
+        XCTAssertEqual(Counts.depthInLua, 1) // That is, just the record() closure itself
+
+        // exit is called even when the closure errors
+        try L.load(string: "throws()")
+        XCTAssertThrowsError(try L.pcall(nargs: 0, nret: 0))
+        XCTAssertEqual(Counts.depth, 0)
+
+        // A non-zero result from exit replaces the closure's result with a memory error
+        Counts.failExit = true
+        try L.load(string: "record()")
+        XCTAssertThrowsError(try L.pcall(nargs: 0, nret: 0, traceback: false)) { err in
+            XCTAssertEqual((err as? LuaCallError)?.errorString, "not enough memory")
+        }
+        Counts.failExit = false
+        XCTAssertEqual(Counts.depth, 0)
+        XCTAssertEqual(L.gettop(), 0)
+    }
+
     func testSafeLibraries() {
         L.openLibraries(.safe)
         for lib in unsafeLibs {
